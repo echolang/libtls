@@ -1,0 +1,125 @@
+/**
+ * Certificates, keys and protocols that cannot be used, and which `LoadError` says so.
+ */
+
+use ecotest::expect;
+
+internal function kindOf(const tls::LoadError& $e) : string
+{
+    return match ($e) {
+        .unreadable($path, $why) => 'unreadable',
+        .certificate($why) => 'certificate',
+        .key($why) => 'key',
+        .mismatch => 'mismatch',
+        .protocols($why) => 'protocols',
+        .notFromFiles => 'notFromFiles',
+        .setup($why) => 'setup',
+    };
+}
+
+/**
+ * How a server made of these texts fails.
+ */
+internal function refusedText(const string& $certificate, const string& $key) : string
+{
+    return kindOf(expect(tls::Server::of(certificate: $certificate, key: $key))->fails());
+}
+
+/**
+ * How a server and a client that offer `$names` fail, when both do it the same way.
+ */
+internal function refusedNames(array<string> $names) : string
+{
+    $server = kindOf(expect(tls::Server::of(certificate: cert('ec.pem'), key: cert('ec.key'), protocols: $names))->fails());
+    $client = kindOf(expect(tls::Client::trusting(roots: cert('ca.pem'), protocols: $names))->fails());
+
+    expect($client)->is($server);
+    return $server;
+}
+
+test a_missing_file_is_named
+{
+    $e = expect(tls::Server::load(certificate: 'tests/certs/none.pem', key: 'tests/certs/ec.key'))->fails();
+
+    expect(kindOf($e))->is('unreadable');
+    expect("{$e}")->has('none.pem');
+
+    $key = expect(tls::Server::load(certificate: 'tests/certs/ec.pem', key: 'tests/certs/none.key'))->fails();
+
+    expect(kindOf($key))->is('unreadable');
+    expect("{$key}")->has('none.key');
+}
+
+test a_key_of_another_certificate_is_a_mismatch
+{
+    $e = expect(tls::Server::load(certificate: 'tests/certs/ec.pem', key: 'tests/certs/rsa.key'))->fails();
+
+    expect(kindOf($e))->is('mismatch');
+    expect("{$e}")->has('the key does not belong to the certificate');
+}
+
+test text_that_does_not_parse_says_which_it_was
+{
+    expect(refusedText('not a certificate', cert('ec.key')))->is('certificate');
+    expect(refusedText('', cert('ec.key')))->is('certificate');
+    expect(refusedText(cert('ec.pem'), 'not a key'))->is('key');
+    expect(refusedText(cert('ec.pem'), ''))->is('key');
+    expect(kindOf(expect(tls::Client::trusting(roots: 'not a certificate'))->fails()))->is('certificate');
+}
+
+test text_with_a_nul_inside_is_not_cut_short
+{
+    $certificate = cert('ec.pem');
+    $key = cert('ec.key');
+    $roots = cert('ca.pem');
+
+    $certificate->append("\x00more");
+    $key->append("\x00more");
+    $roots->append("\x00more");
+
+    expect(refusedText($certificate, cert('ec.key')))->is('certificate');
+    expect(refusedText(cert('ec.pem'), $key))->is('key');
+    expect(kindOf(expect(tls::Client::trusting(roots: $roots))->fails()))->is('certificate');
+}
+
+test protocols_that_cannot_be_offered_are_refused
+{
+    expect(refusedNames(['']))->is('protocols');
+    expect(refusedNames(['h2', '']))->is('protocols');
+    expect(refusedNames(['a,b']))->is('protocols');
+    expect(refusedNames(["h2\x00x"]))->is('protocols');
+    expect(refusedNames(['1', '2', '3', '4', '5', '6', '7', '8', '9']))->is('protocols');
+
+    // none at all is a choice, not a mistake
+    expect(tls::Server::of(certificate: cert('ec.pem'), key: cert('ec.key'), protocols: []))->ok();
+}
+
+test a_host_nobody_can_check_is_refused
+{
+    $c = trusting();
+
+    foreach (['', "localhost\x00.example.com"] as const &$host) {
+        $p = guard tcp::Stream::pair(ms(5000));
+
+        expect(expect($c->connect($p->client, host: $host))->fails()->name())->is('invalid');
+        expect($p->client->closed())->yes(says: 'a failure closes the socket');
+    }
+}
+
+test the_callers_key_is_left_alone
+{
+    $key = cert('ec.key');
+    $before = $key->clone();
+
+    expect(tls::Server::of(certificate: cert('ec.pem'), key: $key))->ok();
+    expect($key == $before)->yes();
+}
+
+test a_wiped_text_is_gone
+{
+    $secret = cert('ec.key');
+
+    tls::wipe($secret);
+    expect($secret->contains('PRIVATE'))->no();
+    expect($secret->contains("\x00"))->yes();
+}

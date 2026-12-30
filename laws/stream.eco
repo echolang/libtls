@@ -1,0 +1,26 @@
+/**
+ * Laws for what a connection waits for: never for something that cannot come (a hang), and never
+ * for something nobody will take (a poller that spins).
+ */
+
+namespace tls;
+
+// the peer speaks next until the handshake is done, whatever the caller wants
+law needed::shaking_reads(tcp::Interest? $want)
+    => needed(false, false, $want) === (tcp::Interest::read as tcp::Interest?) && needed(true, false, $want) === (tcp::Interest::both as tcp::Interest?);
+
+// with the handshake done and nothing owed, a connection waits like a plain stream
+law needed::settled(tcp::Interest? $want) => needed(false, true, $want) === $want;
+
+// ciphertext that waits always gets somebody to wait for its room
+law needed::owed_goes(bool $ready, tcp::Interest? $want)
+    => needed(true, $ready, $want) === (tcp::Interest::write as tcp::Interest?) || needed(true, $ready, $want) === (tcp::Interest::both as tcp::Interest?);
+
+law stillOpen::reading_open(tcp::Interest $want) => stillOpen(false, $want) === ($want as tcp::Interest?);
+
+law stillOpen::reading_shut(tcp::Interest $want)
+    => $want == tcp::Interest::read && stillOpen(true, $want) == null || $want != tcp::Interest::read && stillOpen(true, $want) === (tcp::Interest::write as tcp::Interest?);
+
+// once this side reads no more, nothing waits for bytes that no read will take
+law shut_never_reads(bool $owes, tcp::Interest $want) where stillOpen(true, $want) != null
+    => needed($owes, true, stillOpen(true, $want)) === (tcp::Interest::write as tcp::Interest?);

@@ -1,0 +1,99 @@
+/**
+ * One server for many connections at once, and a new certificate under load.
+ */
+
+use ecotest::expect;
+use std::thread;
+
+/**
+ * One request and its answer over a new connection. False when the exchange failed.
+ */
+internal function roundTrip(tls::Client $c, tls::Server $s, int32 $i) : bool
+{
+    $ends = fresh($c, $s);
+    $client = $ends->client;
+    $server = $ends->server;
+    $echo = guard thread::spawn(function() : bool {
+        $got = '';
+        usize? $n = guard $server->read($got, 64, ms(10000)) else {
+            return false;
+        }
+
+        return $server->write($got, ms(10000))->has_value();
+    });
+    $back = '';
+    $sent = $client->write("hello {$i}", ms(10000))->has_value();
+    bool $got = $client->read($back, 64, ms(10000))->has_value();
+
+    return $echo->wait() && $sent && $got && $back == "hello {$i}";
+}
+
+test many_threads_share_a_server_while_it_reloads
+{
+    $s = serverWith('ec');
+    $c = trusting();
+    array<thread::task<int32>> $tasks = [];
+
+    foreach (0 .. 8 as $t) {
+        $task = guard thread::spawn(function() : int32 {
+            int32 $good = 0;
+
+            foreach (0 .. 40 as $i) {
+                if (roundTrip($c, $s, $i as int32)) {
+                    $good = $good + 1;
+                }
+            }
+
+            return $good;
+        });
+
+        $tasks[] = mv $task;
+    }
+
+    foreach (0 .. 50 as $i) {
+        if ($i % 2 == 0) {
+            guard $s->reload(certificate: cert('next.pem'), key: cert('next.key'));
+        } else {
+            guard $s->reload();
+        }
+
+        thread::sleep(2);
+    }
+
+    int32 $good = 0;
+
+    while (!$tasks->empty()) {
+        $t = $tasks->pop();
+
+        $good = $good + $t->wait();
+    }
+
+    expect($good)->is(320);
+}
+
+test a_reload_that_fails_changes_nothing
+{
+    $s = serverWith('ec');
+
+    expect(kindOf(expect($s->reload(certificate: cert('ec.pem'), key: cert('rsa.key')))->fails()))->is('mismatch');
+    expect(shaken(fresh(trusting(), $s)))->yes();
+
+    $text = guard tls::Server::of(certificate: cert('ec.pem'), key: cert('ec.key'));
+
+    expect(kindOf(expect($text->reload())->fails()))->is('notFromFiles');
+}
+
+test an_open_connection_outlives_its_certificate
+{
+    $s = serverWith('ec');
+    $ends = fresh(trusting(), $s);
+
+    expect(shaken($ends))->yes();
+    guard $s->reload(certificate: cert('rsa.pem'), key: cert('rsa.key'));
+    guard $ends->client->write('still here', ms(2000));
+
+    $got = '';
+    usize? $n = guard $ends->server->read($got, 64, ms(2000));
+
+    expect($got)->is('still here');
+}

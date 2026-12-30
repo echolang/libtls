@@ -1,0 +1,530 @@
+/**
+ * Bytes over a connection: both ways, more than fits, files, and how it ends.
+ */
+
+use ecotest::expect;
+use std::fs;
+use std::io;
+use std::thread;
+
+test four_megabytes_both_ways_at_once
+{
+    $ends = connected();
+    $a = $ends->client;
+    $b = $ends->server;
+    $big = pattern(1048576 * 4);
+
+    // each end is read and written by two threads at the same time
+    $up = guard thread::spawn(function() : bool {
+        $sent = $a->write($big, ms(20000))->has_value();
+
+        return $sent && $a->shutdown(.write)->has_value();
+    });
+    $down = guard thread::spawn(function() : bool {
+        bool $sent = $b->write($big, ms(20000))->has_value();
+
+        return $sent && $b->shutdown(.write)->has_value();
+    });
+    $far = guard thread::spawn(function() : bool {
+        return drain($b) == $big;
+    });
+
+    expect(drain($a) == $big)->yes(says: 'the same bytes');
+    expect($far->wait())->yes();
+    expect($up->wait())->yes();
+    expect($down->wait())->yes();
+}
+
+test a_head_and_a_body_arrive_as_one
+{
+    $ends = connected();
+
+    guard $ends->server->write('head ', 'body', ms(2000));
+    $ends->server->close();
+    expect(drain($ends->client))->is('head body');
+}
+
+test what_the_socket_cannot_take_is_owed
+{
+    $ends = connected();
+    $b = $ends->server;
+    $chunk = pattern(65536);
+    usize $sent = 0;
+
+    // nobody reads: at some point no more is taken
+    while (true) {
+        usize? $put = guard $b->tryWrite($chunk, 0);
+        usize $n = guard $put else {
+            break;
+        }
+
+        $sent = $sent + $n;
+    }
+
+    expect(expect($b->tryFlush())->ok())->no(says: 'it still holds some');
+    expect(asks($b, tcp::Interest::read))->is('both');
+    expect(asks($b, null))->is('write');
+
+    // the end of the stream waits behind it
+    guard $b->shutdown(.write);
+    expect(expect($b->tryWrite($chunk, 0))->fails()->name())->is('closed');
+
+    $rest = guard thread::spawn(function() : bool {
+        return $b->finish(ms(20000))->has_value();
+    });
+    $got = drain($ends->client);
+
+    $ends->client->close();
+    // every byte that was taken arrives
+    expect($got->size())->is($sent);
+    expect($rest->wait())->yes();
+}
+
+test a_read_that_leaves_some_says_so
+{
+    $ends = connected();
+    $got = '';
+
+    guard $ends->client->write('0123456789', ms(2000));
+    guard $ends->client->write('abc', ms(2000));
+
+    usize? $n = guard $ends->server->read($got, 4, ms(2000));
+
+    expect($got)->is('0123');
+    expect($ends->server->buffered())->yes();
+    expect(expect($ends->server->wait(.read, ms(0)))->ok())->yes(says: 'no need to wait for what is here');
+
+    while ($got->size() < 13) {
+        usize? $more = guard $ends->server->read($got, 64, ms(2000));
+    }
+
+    usize? $none = guard $ends->server->tryRead($got, 64);
+
+    expect($none)->none();
+    expect($ends->server->buffered())->no(says: 'null means nothing is left');
+    expect($got)->is('0123456789abc');
+}
+
+test a_file_is_read_and_encrypted
+{
+    $ends = connected();
+    $b = $ends->server;
+    $bytes = pattern(300000);
+    $dir = ecotest::TempDir();
+    $at = $dir->write('file', $bytes);
+
+    $f = guard fs::open($at, .read);
+    $all = guard thread::spawn(function() : string {
+        return drain($ends->client);
+    });
+    uint64 $offset = 10;
+
+    while (true) {
+        usize? $put = guard $b->trySendFile($f->fd(), $offset, 1000000);
+
+        if ($put == null) {
+            expect(expect($b->wait(.write, ms(5000)))->ok())->yes();
+            continue;
+        }
+
+        usize $n = guard $put;
+
+        if ($n == 0) {
+            break;
+        }
+
+        $offset = $offset + ($n as uint64);
+    }
+
+    guard $b->shutdown(.write);
+
+    $whole = pattern(10);
+
+    $whole->append($all->wait());
+    expect($whole == $bytes)->yes(says: 'the same bytes');
+    $f->close();
+}
+
+test a_connection_cut_without_a_goodbye_is_no_clean_end
+{
+    $ends = connected();
+
+    guard $ends->client->write('half of it', ms(2000));
+    guard $ends->raw->shutdown(.write);
+
+    $got = '';
+    usize? $n = guard $ends->server->read($got, 64, ms(2000));
+
+    expect($got)->is('half of it');
+
+    $end = $ends->server->read($got, 64, ms(2000));
+
+    $why = expect($end)->fails();
+
+    expect($why->name())->is('layer');
+    expect("{$why}")->has('without a goodbye');
+
+    // the other direction still works
+    guard $ends->server->write('noted', ms(2000));
+    $got = '';
+
+    usize? $m = guard $ends->client->read($got, 64, ms(2000));
+
+    expect($got)->is('noted');
+}
+
+test a_goodbye_is_a_clean_end_and_the_answer_still_goes
+{
+    $ends = connected();
+
+    guard $ends->client->shutdown(.write);
+    expect(expect($ends->client->tryWrite('late', 0))->fails()->name())->is('closed');
+    expect(drain($ends->server))->is('');
+    guard $ends->server->write('bye', ms(2000));
+    $ends->server->close();
+    expect(drain($ends->client))->is('bye');
+}
+
+test a_changed_byte_is_noticed
+{
+    $ends = connected();
+
+    // a record of the right shape that no key made
+    $forged = "\x17\x03\x03\x00\x20";
+
+    $forged->append(pattern(32));
+    guard $ends->raw->write($forged, ms(2000));
+
+    $got = '';
+    $r = $ends->server->read($got, 64, ms(2000));
+
+    expect(expect($r)->fails()->name())->is('layer');
+    expect($got)->is('');
+}
+
+test a_close_wakes_a_blocked_read
+{
+    $ends = connected();
+    $b = $ends->server;
+    $reader = guard thread::spawn(function() : string {
+        $got = '';
+
+        return expect($b->read($got, 64, ms(20000)))->fails()->name();
+    });
+
+    thread::sleep(50);
+    $b->close();
+    expect($reader->wait())->is('closed');
+    expect($b->closed())->yes();
+    expect(expect($b->write('x', ms(100)))->fails()->name())->is('closed');
+    expect(expect($b->shutdown(.write))->fails()->name())->is('closed');
+    expect(expect($b->tryHandshake())->fails()->name())->is('closed');
+    expect($b->version())->is(0);
+    $b->close();
+}
+
+test a_write_that_times_out_breaks_the_write_side
+{
+    $ends = connected();
+    $big = pattern(16777216);
+
+    expect(expect($ends->server->write($big, ms(100)))->fails()->name())->is('timeout');
+    expect(expect($ends->server->write('more', ms(100)))->fails()->name())->is('broken');
+}
+
+test a_quiet_read_ends_at_its_deadline
+{
+    $ends = connected();
+    $got = '';
+    usize? $n = guard $ends->server->read($got, 64, ms(30));
+
+    expect($n)->none();
+}
+
+test a_poller_serves_it_as_a_link
+{
+    $ends = connected();
+    tcp::Link $link = $ends->server;
+    $p = guard tcp::Poller::open();
+    array<tcp::Event> $events = [];
+    $got = '';
+
+    // whatever the handshake left is read before arming
+    usize? $none = guard $link->tryRead($got, 64);
+
+    guard $p->add(link: $link, 7, $link->needs(tcp::Interest::read) ?? .read, .oneshot);
+    guard $ends->client->write('ready', ms(2000));
+
+    guard $p->wait($events, ms(5000));
+
+    expect($events->count())->is(1);
+    expect($events[0]->token)->is(7);
+
+    usize? $read = guard $link->tryRead($got, 64);
+
+    expect($got)->is('ready');
+}
+
+/**
+ * What `$s` has to send, taken out of it.
+ */
+internal function wireOf(ptr<uint8> $s) : string
+{
+    $out = '';
+    $any = tls::takeWire($s, $out);
+
+    return $out;
+}
+
+test records_with_nothing_in_them_are_no_end
+{
+    $p = guard tcp::Stream::pair(ms(5000));
+    $server = guard serverWith('ec')->accept($p->server);
+    $peer = shakenPeer($p->client, $server);
+    $text = 'behind them';
+    int32 $code = 0;
+
+    // a peer may send empty records to hide how much it says
+    expect(tls::tls_write($peer->raw, $text->data(), 0, &$code))->is(0);
+    expect(tls::tls_write($peer->raw, $text->data(), 0, &$code))->is(0);
+    expect(tls::tls_write($peer->raw, $text->data(), $text->size() as int64, &$code))->is(11);
+    guard $p->client->write(wireOf($peer->raw), ms(2000));
+
+    $got = '';
+    usize? $n = guard $server->read($got, 64, ms(2000));
+
+    expect($got)->is('behind them');
+    tls::tls_free($peer->raw);
+}
+
+test the_end_still_goes_after_a_write_timed_out
+{
+    $ends = connected();
+
+    expect(expect($ends->server->write(pattern(16777216), ms(100)))->fails()->name())->is('timeout');
+    guard $ends->server->shutdown(.write);
+
+    $drop = '';
+
+    // the peer hears the end before its deadline
+    expect(tcp::readAll($ends->raw, $drop, max: 1073741824, ms(2000)))->fine();
+}
+
+test a_write_that_times_out_mid_handshake_ends_it
+{
+    $ends = fresh(trusting(), serverWith('ec'));
+
+    // the client has not spoken, so nothing can be written yet
+    expect(expect($ends->server->write('early', ms(30)))->fails()->name())->is('timeout');
+
+    $spoke = $ends->client->tryHandshake();
+
+    expect($spoke)->ok();
+    thread::sleep(20);
+    expect(expect($ends->server->tryHandshake())->fails()->name())->is('broken');
+
+    $got = '';
+    $by = ms(2000);
+
+    expect(expect($ends->server->read($got, 64, $by))->fails()->name())->is('broken');
+    expect($by->passed())->no(says: 'it does not sit out the deadline');
+}
+
+test a_wait_for_a_side_shut_here_is_closed_before_the_handshake
+{
+    $ends = fresh(trusting(), serverWith('ec'));
+
+    guard $ends->server->shutdown(.read);
+    expect(expect($ends->server->wait(.read, ms(300)))->fails()->name())->is('closed');
+}
+
+test a_wait_for_a_side_shut_here_is_closed
+{
+    $ends = connected();
+
+    guard $ends->server->shutdown(.read);
+    expect(expect($ends->server->wait(.read, ms(300)))->fails()->name())->is('closed');
+    expect(expect($ends->server->wait(.both, ms(300)))->ok())->yes(says: 'there is room to write');
+}
+
+internal extern {
+    function tls_peer_warn(ptr<uint8> $s) : int32;
+    function tls_peer_renegotiate(ptr<uint8> $s) : int32;
+}
+
+test a_warning_does_not_swallow_what_follows_it
+{
+    $s = serverWith('ec');
+
+    $s->only(12);
+
+    $p = guard tcp::Stream::pair(ms(5000));
+    $server = guard $s->accept($p->server);
+    $peer = shakenPeer($p->client, $server);
+
+    // both in one piece, so the data is here before the warning is looked at
+    expect(tls_peer_warn($peer->raw))->is(0);
+
+    int32 $code = 0;
+    $text = 'behind it';
+    int32 $w = tls::tls_write($peer->raw, $text->data(), $text->size() as int64, &$code);
+
+    expect($w)->is(9);
+    guard $p->client->write(wireOf($peer->raw), ms(2000));
+
+    $got = '';
+    usize? $n = guard $server->read($got, 64, ms(500));
+
+    expect($got)->is('behind it');
+    tls::tls_free($peer->raw);
+}
+
+test a_peer_that_never_reads_its_answers_is_let_go
+{
+    $s = serverWith('ec');
+
+    $s->only(12);
+
+    $p = guard tcp::Stream::pair(ms(5000));
+
+    guard $p->server->buffers(send: 8192, receive: 0);
+    guard $p->client->buffers(send: 0, receive: 8192);
+
+    $server = guard $s->accept($p->server);
+    $peer = shakenPeer($p->client, $server);
+    $got = '';
+    $why = '';
+    usize $sent = 0;
+
+    // every one of these is answered, and nobody takes the answers
+    while ($why->empty() && $sent < 16777216) {
+        foreach (0 .. 500 as $i) {
+            expect(tls_peer_renegotiate($peer->raw))->is(0);
+        }
+
+        $asked = wireOf($peer->raw);
+        usize $at = 0;
+
+        while ($at < $asked->size()) {
+            usize? $put = guard $p->client->tryWrite($asked, $at) else {
+                break;
+            }
+
+            $at = $at + ($put ?? 0);
+
+            guard $server->tryRead($got, 64) else ($e) {
+                $why = $e->name();
+                break;
+            }
+        }
+
+        $sent = $sent + $at;
+    }
+
+    expect($why)->is('layer');
+    tls::tls_free($peer->raw);
+}
+
+test a_flood_without_data_does_not_outlast_a_deadline
+{
+    $s = serverWith('ec');
+
+    $s->only(12);
+
+    $p = guard tcp::Stream::pair(ms(5000));
+    $server = guard $s->accept($p->server);
+    $peer = shakenPeer($p->client, $server);
+    $socket = $p->client;
+
+    foreach (0 .. 300000 as $i) {
+        int32 $asked = tls_peer_renegotiate($peer->raw);
+    }
+
+    $flood = wireOf($peer->raw);
+    $over = Flag();
+
+    // the peer takes its answers, so nothing but the deadline ends the read
+    $eater = guard thread::spawn(function() : bool {
+        while (true) {
+            $drop = '';
+            usize? $n = guard $socket->read($drop, 65536, ms(10000)) else {
+                return true;
+            }
+        }
+    });
+    $sender = guard thread::spawn(function() : bool {
+        $sent = $socket->write($flood, ms(10000))->has_value();
+
+        $over->set->store(true);
+        return $sent;
+    });
+    $got = '';
+    usize? $n = guard $server->read($got, 64, ms(50));
+
+    expect($n == null)->yes();
+    expect($over->set->load())->no(says: 'the read ends while the flood still comes');
+
+    $server->close();
+    $socket->close();
+
+    bool $sent = $sender->wait();
+    bool $eaten = $eater->wait();
+
+    tls::tls_free($peer->raw);
+}
+
+/**
+ * Something that happened, told from one thread to another.
+ */
+#[atomic]
+internal class Flag
+{
+    public atomic<bool> $set;
+
+    public constructor()
+    {
+        $this->set = atomic<bool>(false);
+    }
+}
+
+/**
+ * A client session driven by hand, for a test that sends records of its own. `$raw` is the test's
+ * to free.
+ */
+internal struct Peer
+{
+    public tls::Config $config;
+    public ptr<uint8> $raw;
+}
+
+/**
+ * A `Peer` over `$socket` whose handshake with `$server` is done.
+ */
+internal function shakenPeer(tcp::Stream $socket, tls::Stream $server) : Peer
+{
+    array<string> $none = [];
+    $config = guard tls::Config::trusting(cert('ca.pem'), $none);
+    int32 $code = 0;
+    $host = tls::cstrOf('localhost');
+    $raw = tls::tls_new($config->raw, $host->data(), &$code);
+    $by = ms(5000);
+    $in = '';
+
+    while (!$by->passed()) {
+        int64 $left = $in->size() as int64;
+        int32 $rc = tls::tls_handshake($raw, $in->data(), &$left, &$code);
+
+        guard $socket->write(wireOf($raw), ms(2000));
+
+        $done = guard $server->tryHandshake();
+
+        if ($rc == 0 && $done) {
+            return Peer($config, $raw);
+        }
+
+        $in = '';
+        usize? $n = guard $socket->read($in, 65536, ms(20));
+    }
+
+    die('the peer never got through its handshake');
+}

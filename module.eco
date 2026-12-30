@@ -1,0 +1,44 @@
+/*
+ * libtls: TLS 1.2 and 1.3 over a libtcp stream.
+ *
+ * A `tls::Stream` is a `tcp::Link`, so a server or a client written for one
+ * runs encrypted without knowing. `tls::Server` is a `tcp::Acceptor`: it
+ * wraps what a listener accepts. The cryptography is Mbed TLS, vendored
+ * under c/mbedtls and compiled with the module. No OpenSSL to install.
+ */
+
+#[module: "libtls"]
+#[version: "0.1.0"] // x-release-please-version
+#[requires: "echolang/libtcp" { version: "^1.0.0" }]
+#[epm::echoc: ">=0.19.0"]
+#[epm::license: "MIT"]
+#[epm::description: "tls 1.2 and 1.3 for echolang, over libtcp"]
+
+#[sources: ["src/*.eco", "laws/*.eco"]]
+
+#[cc: sources ["c/tls.c", "c/mbedtls/*/*.c"]]
+#[cc: include "c/config"]
+#[cc: include "c/mbedtls/include"]
+#[cc: include "c/mbedtls/tls"]
+#[cc: include "c/mbedtls/core"]
+#[cc: include "c/mbedtls/builtin"]
+#[cc: include "c/mbedtls/extras"]
+#[cc: include "c/mbedtls/platform"]
+#[cc: include "c/mbedtls/utilities"]
+#[cc: flag "-O2"]
+
+// mbed tls asks for plain POSIX, which hides the types its own sysctl header needs
+#[if: os == darwin]
+#[cc: flag "-D_DARWIN_C_SOURCE"]
+#[end]
+
+// BCryptGenRandom, which seeds the generator
+#[if: os == windows]
+#[link: lib "bcrypt"]
+#[end]
+
+#[target: test] {
+    #[sources: "tests/*.eco"]
+    #[cc: sources "tests/peer.c"]
+    #[requires: "echolang/ecotest" { version: "^0.3" }]
+}

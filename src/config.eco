@@ -1,0 +1,108 @@
+/**
+ * What sessions are made from: certificates, a key and the protocols offered, parsed once and
+ * read by every session at the same time.
+ */
+
+namespace tls;
+
+internal const string NUL_INSIDE = 'there is a NUL byte in it';
+
+/**
+ * Owns the C configuration. Every session holds on to the one it was made from, so replacing a
+ * server's certificate never pulls the old one from under an open connection.
+ */
+#[atomic]
+internal class Config
+{
+    public const ptr<uint8> $raw;
+
+    public constructor(ptr<uint8> $raw)
+    {
+        $this->raw = $raw;
+    }
+
+    destructor()
+    {
+        tls_config_free($this->raw);
+    }
+
+    /**
+     * For a server: its chain, the leaf first, and the key of the leaf.
+     */
+    public static function serving(const string& $certificate, const string& $key, const array<string>& $protocols) : result<Config, LoadError>
+    {
+        if (cut($certificate)) {
+            return .error(.certificate(NUL_INSIDE));
+        }
+
+        if (cut($key)) {
+            return .error(.key(NUL_INSIDE));
+        }
+
+        // before the key is copied: nothing may return between that and the wipe
+        $names = try listOf($protocols);
+        $chain = cstrOf($certificate);
+        $secret = cstrOf($key);
+        int32 $part = 0;
+        int32 $code = 0;
+        $raw = tls_server_config($chain->data(), $secret->data(), $names->data(), &$part, &$code);
+
+        // a copy made for C is ours, the text itself is the caller's
+        if (!$key->terminated()) {
+            wipe($secret);
+        }
+
+        if ($raw:$ == null) {
+            return .error(refusal($part, $code));
+        }
+
+        return .ok(Config($raw));
+    }
+
+    /**
+     * For a client that trusts `$roots` and nothing else.
+     */
+    public static function trusting(const string& $roots, const array<string>& $protocols) : result<Config, LoadError>
+    {
+        if (cut($roots)) {
+            return .error(.certificate(NUL_INSIDE));
+        }
+
+        $trusted = cstrOf($roots);
+        $names = try listOf($protocols);
+        int32 $part = 0;
+        int32 $code = 0;
+        $raw = tls_client_config($trusted->data(), $names->data(), &$part, &$code);
+
+        if ($raw:$ == null) {
+            return .error(refusal($part, $code));
+        }
+
+        return .ok(Config($raw));
+    }
+}
+
+/**
+ * ALPN names as C takes them, comma separated and terminated.
+ */
+internal function listOf(const array<string>& $protocols) : result<string, LoadError>
+{
+    foreach ($protocols as const &$name) {
+        // an empty name alone would join to no list at all, and offer nothing without a word
+        if ($name->empty()) {
+            return .error(.protocols('one of them is empty'));
+        }
+
+        if ($name->contains(',')) {
+            return .error(.protocols("'{$name}' is not one protocol: give each its own entry"));
+        }
+
+        if (cut($name)) {
+            return .error(.protocols(NUL_INSIDE));
+        }
+    }
+
+    $names = str::join($protocols, ',');
+
+    return .ok(cstrOf($names));
+}

@@ -1,0 +1,2 @@
+# files c/mbedtls takes from a release, as released
+c/mbedtls/** linguist-vendored -text

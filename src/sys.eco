@@ -1,0 +1,102 @@
+/**
+ * C symbols from c/tls.c. One block: a C symbol may only appear once per
+ * module.
+ */
+
+namespace tls;
+
+internal extern {
+    function tls_error_text(int32 $code, ptr<uint8> $buf, int32 $len) : int32;
+    function tls_server_config(ptr<const uint8> $cert, ptr<const uint8> $key, ptr<const uint8> $protocols, ptr<int32> $part, ptr<int32> $code) : ptr<uint8>;
+    function tls_client_config(ptr<const uint8> $roots, ptr<const uint8> $protocols, ptr<int32> $part, ptr<int32> $code) : ptr<uint8>;
+    function tls_only_version(ptr<uint8> $config, int32 $version) : void;
+    function tls_wipe(ptr<const uint8> $buf, int64 $len) : void;
+    function tls_config_free(ptr<uint8> $config) : void;
+    function tls_new(ptr<uint8> $config, ptr<const uint8> $host, ptr<int32> $code) : ptr<uint8>;
+    function tls_free(ptr<uint8> $s) : void;
+    function tls_handshake(ptr<uint8> $s, ptr<const uint8> $in, ptr<int64> $len, ptr<int32> $code) : int32;
+    function tls_read(ptr<uint8> $s, ptr<const uint8> $in, ptr<int64> $len, ptr<uint8> $buf, int64 $room, ptr<int32> $code) : int32;
+    function tls_write(ptr<uint8> $s, ptr<const uint8> $buf, int64 $len, ptr<int32> $code) : int32;
+    function tls_goodbye(ptr<uint8> $s) : void;
+    function tls_pending(ptr<uint8> $s) : int32;
+    function tls_waiting(ptr<uint8> $s) : int64;
+    function tls_take(ptr<uint8> $s, ptr<uint8> $buf) : void;
+    function tls_version(ptr<uint8> $s) : int32;
+    function tls_protocol(ptr<uint8> $s) : ptr<uint8>;
+}
+
+internal const int32 TLS_AGAIN = -1;
+internal const int32 TLS_END = -2;
+internal const int32 TLS_FAILED = -3;
+
+/**
+ * What a failure code of c/tls.c means, as a sentence.
+ */
+internal function textOf(int32 $code) : string
+{
+    $text = '';
+
+    $text->reserve(256);
+
+    int32 $n = tls_error_text($code, $text->spare(), 256);
+
+    $text->commit($n as usize);
+    return $text;
+}
+
+/**
+ * A NUL-terminated copy of `$s` for a C call. C reads up to the first NUL, so whatever comes from a
+ * caller goes through `cut` first.
+ */
+internal function cstrOf(const string& $s) : string
+{
+    if ($s->terminated()) {
+        return $s;
+    }
+
+    return $s->clone();
+}
+
+/**
+ * Overwrite `$s` with zeros. Copies of a string share its bytes, so this is only for one that was
+ * made here and never handed out: a caller's own text would go with it.
+ */
+internal function wipe(const string& $s) : void
+{
+    tls_wipe($s->data(), $s->size() as int64);
+}
+
+/**
+ * Whether C would see only the start of `$s`: there is a NUL inside.
+ */
+internal function cut(const string& $s) : bool
+{
+    return $s->contains("\x00");
+}
+
+/**
+ * Move the ciphertext `$raw` has to send to the end of `$into`: false when there is none.
+ */
+internal function takeWire(ptr<uint8> $raw, string& $into) : bool
+{
+    usize $waiting = tls_waiting($raw) as usize;
+
+    if ($waiting == 0) {
+        return false;
+    }
+
+    $into->reserve($into->size() + $waiting);
+    tls_take($raw, $into->spare());
+    $into->commit($waiting);
+    return true;
+}
+
+/**
+ * A failure of the session as the error a `Link` reports.
+ */
+internal function failure(int32 $code) : tcp::Error
+{
+    $why = textOf($code);
+
+    return .layer("tls: {$why}");
+}

@@ -1,0 +1,22 @@
+/**
+ * `str::from` for this library's error, so `"{$e}"` works. Own file because a namespace is a
+ * property of the file.
+ */
+
+namespace str;
+
+/**
+ * The error as a sentence.
+ */
+public function from(const tls::LoadError& $e) : string
+{
+    return match ($e) {
+        .unreadable($path, $why) => "tls: {$path}: {$why}",
+        .certificate($why) => "tls: the certificate: {$why}",
+        .key($why) => "tls: the key: {$why}",
+        .mismatch => 'tls: the key does not belong to the certificate',
+        .protocols($why) => "tls: the protocols: {$why}",
+        .notFromFiles => 'tls: this server was not made from files: give reload the new certificate and key',
+        .setup($why) => "tls: {$why}",
+    };
+}

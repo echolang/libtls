@@ -1,0 +1,280 @@
+/**
+ * Getting connected: versions, certificates, protocols, and what is refused.
+ */
+
+use ecotest::expect;
+use std::thread;
+
+internal function speaks(const string& $certificate, int32 $version) : void
+{
+    $s = serverWith($certificate);
+
+    $s->only($version);
+
+    $ends = fresh(trusting(), $s);
+
+    expect(shaken($ends))->yes();
+    expect($ends->server->version())->is($version);
+    expect($ends->client->version())->is($version);
+
+    guard $ends->client->write('ping', ms(2000));
+
+    $got = '';
+    usize? $n = guard $ends->server->read($got, 64, ms(2000));
+
+    expect($got)->is('ping');
+    expect($ends->server->secure())->yes();
+}
+
+test tls_12_and_13_with_both_kinds_of_key
+{
+    speaks('ec', 12);
+    speaks('ec', 13);
+    speaks('rsa', 12);
+    speaks('rsa', 13);
+}
+
+test the_newest_version_wins
+{
+    expect(connected()->server->version())->is(13);
+}
+
+/**
+ * Hand what one side sent to the other a byte at a time.
+ */
+internal function trickled(int32 $version) : void
+{
+    $s = serverWith('ec');
+
+    $s->only($version);
+
+    // the server is one hop further away: everything the client says passes through here
+    $front = guard tcp::Stream::pair(ms(5000));
+    $back = guard tcp::Stream::pair(ms(5000));
+    $client = guard trusting()->connect($front->client, host: 'localhost');
+    $server = guard $s->accept($back->server);
+    $near = $front->server;
+    $far = $back->client;
+    $by = ms(20000);
+    $sent = false;
+    $got = '';
+
+    while (!$by->passed() && $got != 'ping') {
+        $mine = guard $client->tryHandshake();
+        $said = '';
+        $up = $near->tryRead($said, 65536);
+
+        foreach (0 .. $said->size() as $i) {
+            $one = '';
+
+            $one->push($said->byte($i));
+            guard $far->write($one, ms(2000));
+
+            // it looks after every byte, and has nothing to say to most
+            $r = $server->tryRead($got, 64);
+
+            expect($r)->ok();
+        }
+
+        $idle = $server->tryRead($got, 64);
+        $answer = '';
+        $down = $far->tryRead($answer, 65536);
+
+        guard $near->write($answer, ms(2000));
+
+        if ($mine && !$sent) {
+            guard $client->write('ping', ms(2000));
+            $sent = true;
+        }
+    }
+
+    expect($got)->is('ping');
+}
+
+test a_byte_at_a_time_is_enough
+{
+    trickled(12);
+    trickled(13);
+}
+
+test the_protocol_both_know_is_agreed_on
+{
+    $s = guard tls::Server::of(certificate: cert('ec.pem'), key: cert('ec.key'), protocols: ['h2', 'http/1.1']);
+    $c = guard tls::Client::trusting(roots: cert('ca.pem'), protocols: ['http/1.1']);
+    $ends = fresh($c, $s);
+
+    expect($ends->server->protocol())->none();
+    expect(shaken($ends))->yes();
+    expect($ends->server->protocol())->some('http/1.1');
+    expect($ends->client->protocol())->some('http/1.1');
+
+    // a client that names none is served, and nothing was agreed
+    expect(connected()->server->protocol())->none();
+}
+
+/**
+ * How the handshake ends on each side when it does not work.
+ */
+internal struct Refusal
+{
+    public string $client;
+    public string $server;
+}
+
+internal function refused(tls::Client $c, tls::Server $s, const string& $host) : Refusal
+{
+    $ends = fresh($c, $s, $host);
+    $r = Refusal('', '');
+    $by = ms(5000);
+
+    while (!$by->passed() && ($r->client == '' || $r->server == '')) {
+        $a = $ends->client->tryHandshake();
+        $b = $ends->server->tryHandshake();
+
+        // in 1.3 a server is done before the client has looked at its certificate: reading tells it
+        $none = '';
+
+        if (!$a->has_value()) {
+            $r->client = "{$a->failure()}";
+        }
+
+        if (!$b->has_value()) {
+            $r->server = "{$b->failure()}";
+        } else if ($b->unwrap()) {
+            $after = $ends->server->tryRead($none, 1);
+
+            if (!$after->has_value()) {
+                $r->server = "{$after->failure()}";
+            }
+        }
+
+        thread::sleep(1);
+    }
+
+    return $r;
+}
+
+test a_client_refuses_a_certificate_that_is_not_for_it
+{
+    // the wrong name, then a CA nobody vouched for
+    $name = refused(trusting(), serverWith('ec'), 'example.com');
+
+    expect($name->client)->has('X509');
+    expect($name->server)->has('tls:');
+
+    $other = guard tls::Client::trusting(roots: cert('rsa.pem'));
+    $ca = refused($other, serverWith('ec'), 'localhost');
+
+    expect($ca->client)->has('X509');
+}
+
+test an_address_the_certificate_names_is_a_host_too
+{
+    expect(shaken(fresh(trusting(), serverWith('ec'), '127.0.0.1')))->yes();
+}
+
+test a_client_with_no_protocol_in_common_is_refused
+{
+    $c = guard tls::Client::trusting(roots: cert('ca.pem'), protocols: ['h2']);
+    $r = refused($c, serverWith('ec'), 'localhost');
+
+    expect($r->server)->isNot('');
+    expect($r->client)->isNot('');
+}
+
+test plain_text_is_no_handshake
+{
+    $ends = fresh(trusting(), serverWith('ec'));
+
+    guard $ends->raw->write("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n", ms(2000));
+
+    $by = ms(5000);
+    $r = $ends->server->tryHandshake();
+
+    while ($r->has_value() && !$by->passed()) {
+        thread::sleep(1);
+        $r = $ends->server->tryHandshake();
+    }
+
+    expect(expect($r)->fails()->name())->is('layer');
+
+    // and it stays failed
+    $none = '';
+
+    expect(expect($ends->server->tryRead($none, 1))->fails()->name())->is('layer');
+    expect(expect($ends->server->write('x', ms(100)))->fails()->name())->is('layer');
+}
+
+test a_peer_that_leaves_mid_handshake_is_a_failure
+{
+    $ends = fresh(trusting(), serverWith('ec'));
+
+    $ends->raw->close();
+
+    $none = '';
+    $r = $ends->server->read($none, 1, ms(5000));
+
+    expect(expect($r)->fails()->name())->is('layer');
+}
+
+test a_handshake_needs_reading_until_it_is_done
+{
+    $ends = fresh(trusting(), serverWith('ec'));
+
+    expect(asks($ends->server, null))->is('read');
+    expect(asks($ends->server, tcp::Interest::write))->is('read');
+    expect(shaken($ends))->yes();
+    expect(asks($ends->server, null))->is('none');
+    expect(asks($ends->server, tcp::Interest::write))->is('write');
+}
+
+test a_reader_hears_what_a_writer_took_off_the_socket
+{
+    $c = trusting();
+    $s = serverWith('ec');
+    int32 $round = 0;
+
+    // a writer that finishes the handshake may take the first message off the socket with it,
+    // which is a race: many short ones
+    while ($round < 200) {
+        $round = $round + 1;
+
+        $ends = fresh($c, $s);
+        $a = $ends->client;
+        $b = $ends->server;
+        $reader = guard thread::spawn(function() : string {
+            $got = '';
+            $n = $b->read($got, 64, ms(3000));
+
+            return $got;
+        });
+        $writer = guard thread::spawn(function() : bool {
+            return $b->write('hello', ms(3000))->has_value();
+        });
+
+        guard $a->write('ping', ms(3000));
+        expect($writer->wait())->yes();
+        expect($reader->wait())->is('ping');
+        $a->close();
+        $b->close();
+    }
+}
+
+test a_failed_handshake_ends_every_wait_for_it
+{
+    $ends = fresh(trusting(), serverWith('ec'));
+    $b = $ends->server;
+    $reader = guard thread::spawn(function() : string {
+        $got = '';
+
+        return expect($b->read($got, 64, ms(3000)))->fails()->name();
+    });
+    $writer = guard thread::spawn(function() : string {
+        return expect($b->write('hello', ms(3000)))->fails()->name();
+    });
+
+    thread::sleep(30);
+    guard $ends->raw->write('GET / HTTP/1.1\r\n\r\n', ms(2000));
+    expect($reader->wait())->is('layer');
+    expect($writer->wait())->is('layer');
+}

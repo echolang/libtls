@@ -1,0 +1,472 @@
+/**
+ * One TLS connection over a `tcp::Stream`.
+ *
+ * One lock guards both directions, since a read can have something to send (a handshake, a
+ * refused renegotiation) and a write moves the same session. Nothing waits under it: a call that
+ * has to wait lets go of it first, so a reader blocked on a quiet peer never holds up a writer.
+ */
+
+use std::thread;
+
+namespace tls;
+
+// how long a wait during the handshake goes without looking whether another thread finished it
+internal const int64 SHAKE_LOOK_MS = 10;
+
+/**
+ * A TLS connection, used like the plain `tcp::Stream` under it. Every method may be called from
+ * any thread, but let one thread at a time read: what one reader takes off the socket and leaves
+ * here does not wake another that waits. The handshake runs by itself with the first read or
+ * write; call `tryHandshake` to put a deadline of its own on it.
+ */
+#[atomic]
+public class Stream : tcp::Source, tcp::Sink, tcp::Pollable, tcp::Link
+{
+    private tcp::Stream $socket;
+
+    // the session reads it for as long as it lives
+    private const Config $config;
+    private thread::mutex<Session> $session;
+
+    // what the session last said, for the calls that take no lock
+    private atomic<bool> $ready;
+    private atomic<bool> $owes;
+    private atomic<bool> $holds;
+    private atomic<bool> $readShut;
+
+    private constructor(tcp::Stream $socket, Config $config, ptr<uint8> $raw)
+    {
+        $this->socket = $socket;
+        $this->config = $config;
+        $this->session = thread::mutex<Session>(Session($socket, $raw));
+        $this->ready = atomic<bool>(false);
+        $this->owes = atomic<bool>(false);
+        $this->holds = atomic<bool>(false);
+        $this->readShut = atomic<bool>(false);
+    }
+
+    destructor()
+    {
+        $this->close();
+    }
+
+    /**
+     * A session over `$socket`, a client's when `$host` names the server, a server's when it is
+     * empty. A failure closes the socket.
+     */
+    internal static function over(tcp::Stream $socket, Config $config, const string& $host) : result<Stream, tcp::Error>
+    {
+        int32 $code = 0;
+        // an empty name is none: a server has nobody to expect
+        $name = cstrOf($host);
+        $raw = tls_new($config->raw, $name->data(), &$code);
+
+        if ($raw:$ == null) {
+            $socket->close();
+            return .error(failure($code));
+        }
+
+        return .ok(Stream($socket, $config, $raw));
+    }
+
+    /**
+     * Read at most `$most` bytes onto `$into`: how many arrived, or null when the deadline passed
+     * first. `.eof` once the peer has said goodbye. A connection cut without one is `.layer`:
+     * what arrived may not be all there was.
+     */
+    public function read(string& $into, usize $most, tcp::Deadline $by) : result<usize?, tcp::Error>
+    {
+        while (true) {
+            usize? $got = try $this->tryRead($into, $most);
+
+            // half a record is no byte yet: a peer that trickles does not outlast the deadline
+            if ($got != null || $by->passed()) {
+                return .ok($got);
+            }
+
+            $more = try $this->wait(.read, $by);
+
+            if (!$more) {
+                return .ok($got);
+            }
+        }
+    }
+
+    /**
+     * What is here already, at most one record of it: read until null before waiting on a poller.
+     */
+    public function tryRead(string& $into, usize $most) : result<usize?, tcp::Error>
+    {
+        $held = $this->session->lock();
+        $got = $held->value->take($into, $most);
+
+        $this->publish($held->value);
+        return $got;
+    }
+
+    /**
+     * Send every byte of `$bytes` before the deadline. After a `.timeout` nothing more can be
+     * written, as on a plain stream. One during the handshake ends the handshake too, and reads
+     * answer `.broken` with it.
+     */
+    public function write(const string& $bytes, tcp::Deadline $by) : status<tcp::Error>
+    {
+        $none = '';
+
+        return $this->write($bytes, $none, $by);
+    }
+
+    /**
+     * Send `$head` then `$body` before the deadline, as one `write` of both.
+     */
+    public function write(const string& $head, const string& $body, tcp::Deadline $by) : status<tcp::Error>
+    {
+        usize $total = $head->size() + $body->size();
+        usize $at = 0;
+
+        while (true) {
+            if ($at < $total) {
+                usize? $put = try $this->offer($head, $body, $at);
+
+                if ($put != null) {
+                    usize $took = guard $put;
+
+                    $at = $at + $took;
+                    continue;
+                }
+            } else {
+                $out = try $this->tryFlush();
+
+                if ($out) {
+                    return .ok;
+                }
+            }
+
+            $room = try $this->wait(.write, $by);
+
+            if (!$room || $by->passed()) {
+                $this->sever();
+                return .error(.timeout);
+            }
+        }
+    }
+
+    /**
+     * Encrypt and send of `$bytes` from `$from` on, without waiting: how many were taken. The last
+     * of them may still be held here as ciphertext, until `tryFlush` answers true. Null while what
+     * was taken before is.
+     */
+    public function tryWrite(const string& $bytes, usize $from = 0) : result<usize?, tcp::Error>
+    {
+        $none = '';
+
+        return $this->offer($bytes, $none, $from);
+    }
+
+    /**
+     * Send what is still held here, without waiting: true once nothing is.
+     */
+    public function tryFlush() : result<bool, tcp::Error>
+    {
+        $held = $this->session->lock();
+        $out = $held->value->drain();
+
+        $this->publish($held->value);
+        return $out;
+    }
+
+    /**
+     * Read of the file and send, as `tryWrite` does: the kernel cannot encrypt it.
+     */
+    public function trySendFile(int32 $file, uint64 $offset, uint64 $count) : result<usize?, tcp::Error>
+    {
+        $held = $this->session->lock();
+        $put = $held->value->putFile($file, $offset, $count);
+
+        $this->publish($held->value);
+        return $put;
+    }
+
+    /**
+     * The handshake as far as it goes without waiting: true once it is done. A failure says why,
+     * and is what every later call answers too.
+     */
+    public function tryHandshake() : result<bool, tcp::Error>
+    {
+        $held = $this->session->lock();
+        $done = $held->value->shake();
+
+        $this->publish($held->value);
+        return $done;
+    }
+
+    /**
+     * Whether a read has something to work on that came off the socket already. No poller reports it.
+     */
+    public const function buffered() : bool
+    {
+        return $this->holds->load();
+    }
+
+    /**
+     * Wait until a call for `$want` may get somewhere: false when the deadline passed first. During
+     * the handshake it takes part in it. `.closed` when this side shut `$want` already.
+     */
+    public function wait(tcp::Interest $want, tcp::Deadline $by) : result<bool, tcp::Error>
+    {
+        while (true) {
+            // before `holds`, which is current once this is true
+            $ready = $this->ready->load();
+            $open = try $this->waitable($want);
+
+            if ($open != tcp::Interest::write && $this->holds->load()) {
+                return .ok(true);
+            }
+
+            $until = $by;
+
+            // any thread may take the handshake on, and what it waits for off the socket with it. a
+            // wait on the socket alone would then never hear of it, so it looks again every so often
+            if (!$ready) {
+                $until = $by->earlier(tcp::Deadline(ms: SHAKE_LOOK_MS));
+            }
+
+            $woke = try $this->socket->wait($this->needs($open) ?? $open, $until);
+
+            if ($woke || $ready || $by->passed()) {
+                return .ok($woke);
+            }
+
+            // done by another thread, or failed there: this says which
+            try $this->tryHandshake();
+        }
+    }
+
+    /**
+     * Shut one direction or both. The goodbye goes before the write side does, and so does what is
+     * still owed: when the socket has no room for it now, the call that sends the last of it shuts
+     * the side.
+     */
+    public function shutdown(tcp::Direction $which) : status<tcp::Error>
+    {
+        $held = $this->session->lock();
+        $shut = $held->value->shut($which);
+
+        $this->publish($held->value);
+        return $shut;
+    }
+
+    /**
+     * Close once the peer has read everything, or the deadline passes.
+     */
+    public function finish(tcp::Deadline $by) : status<tcp::Error>
+    {
+        if ($this->closed()) {
+            return .error(.closed);
+        }
+
+        $done = $this->shutdown(.write);
+
+        while ($done->has_value() && $this->owes->load()) {
+            $room = guard $this->socket->wait(.write, $by) else {
+                break;
+            }
+
+            if (!$room || $by->passed()) {
+                $this->close();
+                return .error(.timeout);
+            }
+
+            $out = $this->tryFlush();
+
+            if (!$out->has_value()) {
+                break;
+            }
+        }
+
+        // from here on it is the peer's end that is waited for, whatever it still sends
+        $drained = $this->socket->finish($by);
+
+        $this->close();
+        return $drained;
+    }
+
+    /**
+     * Close now, from any thread, with a goodbye if there is room for one. Calls waiting on the
+     * connection wake and answer `.closed`.
+     */
+    public function close() : void
+    {
+        $held = $this->session->lock();
+
+        $held->value->close();
+        $this->publish($held->value);
+    }
+
+    /**
+     * True once this side closed it.
+     */
+    public const function closed() : bool
+    {
+        return $this->socket->closed();
+    }
+
+    /**
+     * The peer's address.
+     */
+    public const function remote() : tcp::Address
+    {
+        return $this->socket->peer;
+    }
+
+    /**
+     * Always: what goes over it is encrypted.
+     */
+    public const function secure() : bool
+    {
+        return true;
+    }
+
+    /**
+     * 12 for TLS 1.2, 13 for 1.3, and 0 before the handshake is done.
+     */
+    public function version() : int32
+    {
+        $held = $this->session->lock();
+
+        return $held->value->version();
+    }
+
+    /**
+     * The ALPN protocol both sides agreed on, or null when the client asked for none.
+     */
+    public function protocol() : string?
+    {
+        $held = $this->session->lock();
+
+        return $held->value->protocol();
+    }
+
+    /**
+     * The OS descriptor of the socket, for a `Poller` or another event loop.
+     */
+    public const function handle() : int64
+    {
+        return $this->socket->handle();
+    }
+
+    /**
+     * Until the handshake is done the peer speaks next, whatever the caller wants. After it,
+     * ciphertext that waits needs room before anything else gets anywhere.
+     */
+    public const function needs(tcp::Interest? $want) : tcp::Interest?
+    {
+        $owes = $this->owes->load();
+        $ready = $this->ready->load();
+
+        return needed($owes, $ready, $want);
+    }
+
+    /**
+     * Has the socket keep `$by`, the poller that watches it.
+     */
+    public const function watched(const tcp::Poller& $by) : void
+    {
+        $this->socket->watched($by);
+    }
+
+    /**
+     * Forgets `$by` again.
+     */
+    public const function unwatched(const tcp::Poller& $by) : void
+    {
+        $this->socket->unwatched($by);
+    }
+
+    /**
+     * What of `$want` is still open. The socket knows when writing is over; that reading is, only
+     * the session does.
+     */
+    private const function waitable(tcp::Interest $want) : result<tcp::Interest, tcp::Error>
+    {
+        $open = guard stillOpen($this->readShut->load(), $want) else {
+            return .error(.closed);
+        }
+
+        return .ok($open);
+    }
+
+    private function offer(const string& $head, const string& $body, usize $from) : result<usize?, tcp::Error>
+    {
+        $held = $this->session->lock();
+        $put = $held->value->put($head, $body, $from);
+
+        $this->publish($held->value);
+        return $put;
+    }
+
+    private function sever() : void
+    {
+        $held = $this->session->lock();
+
+        $held->value->sever();
+        $this->publish($held->value);
+    }
+
+    /**
+     * Called under the lock, after every call into the session. `ready` goes last: whoever sees it
+     * also sees what the handshake left to read.
+     */
+    private function publish(const Session& $s) : void
+    {
+        $this->owes->store($s->owes());
+        $this->holds->store($s->holds);
+        $this->readShut->store($s->readShut);
+        $this->ready->store($s->ready);
+    }
+}
+
+/**
+ * What the socket has to be ready for, so that `$want` gets on: `Stream::needs` for a session that
+ * owes ciphertext or not, with its handshake done or not.
+ */
+internal function needed(bool $owes, bool $ready, tcp::Interest? $want) : tcp::Interest?
+{
+    $write = $owes;
+    $read = !$ready;
+
+    if ($want != null) {
+        $asked = guard $want;
+
+        $read = $read || $asked != tcp::Interest::write;
+        $write = $write || ($asked != tcp::Interest::read && $ready);
+    }
+
+    tcp::Interest? $needed = null;
+
+    if ($read && $write) {
+        $needed = .both;
+    } else if ($read) {
+        $needed = .read;
+    } else if ($write) {
+        $needed = .write;
+    }
+
+    return $needed;
+}
+
+/**
+ * What of `$want` is left once this side may have stopped reading, or null when nothing is.
+ */
+internal function stillOpen(bool $readShut, tcp::Interest $want) : tcp::Interest?
+{
+    if (!$readShut || $want == tcp::Interest::write) {
+        return $want;
+    }
+
+    if ($want == tcp::Interest::read) {
+        return null;
+    }
+
+    return .write;
+}

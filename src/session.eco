@@ -1,0 +1,547 @@
+/**
+ * The TLS state of one connection and the ciphertext on its way through, in both directions.
+ */
+
+namespace tls;
+
+// ciphertext read from the socket at once: a whole record and some of the next
+internal const usize WIRE_READ = 32768;
+
+// plaintext encrypted before the socket is asked again: the most one write leaves waiting here
+internal const usize SEAL_STEP = 65536;
+
+// the most plaintext one record holds
+internal const usize RECORD = 16384;
+
+// answers to the peer that may wait in the session while the socket is full: over a hundred refusals
+internal const int64 ANSWERS_MAX = 4096;
+
+// reads off the socket without a byte of data before the caller gets to look at its deadline
+internal const int32 ROUNDS_MAX = 4;
+
+/**
+ * Everything here runs under the lock of the `Stream` that owns it, and nothing here waits.
+ */
+internal struct Session
+{
+    /**
+     * The handshake is done.
+     */
+    public bool $ready = false;
+
+    /**
+     * A read has something to work on that is off the socket already.
+     */
+    public bool $holds = false;
+
+    public bool $closed = false;
+
+    private tcp::Stream $socket;
+    private ptr<uint8> $raw;
+
+    // received, not decrypted yet: from $at on
+    private string $wire = '';
+    private usize $at = 0;
+
+    // encrypted, not sent yet: from $sent on
+    private string $out = '';
+    private usize $sent = 0;
+
+    /**
+     * This side reads no more.
+     */
+    public bool $readShut = false;
+
+    private bool $writeShut = false;
+
+    // the write side is shut as soon as what is owed has gone
+    private bool $last = false;
+
+    // a write failed partway: whatever followed would not decrypt
+    private bool $broken = false;
+
+    // how reading ended, which every read after repeats
+    private tcp::Error? $over = null;
+
+    // the session failed, and nothing works any more
+    private tcp::Error? $failed = null;
+
+    public constructor(tcp::Stream $socket, ptr<uint8> $raw)
+    {
+        $this->socket = $socket;
+        $this->raw = $raw;
+    }
+
+    /**
+     * Ciphertext is waiting for room in the socket.
+     */
+    public const function owes() : bool
+    {
+        return !$this->out->empty();
+    }
+
+    /**
+     * The handshake as far as it goes: true once it is done.
+     */
+    public function shake() : result<bool, tcp::Error>
+    {
+        try $this->alive();
+
+        if ($this->ready) {
+            return .ok(true);
+        }
+
+        // a write gave up on it, and what the handshake still has to send would go nowhere
+        if ($this->broken) {
+            return .error(.broken);
+        }
+
+        while (true) {
+            int32 $code = 0;
+            int64 $left = ($this->wire->size() - $this->at) as int64;
+            $wire = $this->wire->data();
+            int32 $rc = tls_handshake($this->raw, $wire:$ + $this->at, &$left, &$code);
+
+            $this->consumed($left);
+
+            if ($rc == TLS_FAILED) {
+                // the alert that says why, if it still goes
+                $told = $this->flush();
+
+                return .error($this->fail(failure($code)));
+            }
+
+            if ($rc == TLS_END) {
+                return .error($this->fail(.layer('tls: the peer ended the handshake')));
+            }
+
+            guard $this->flush() else ($e) {
+                return .error($this->fail($e));
+            }
+
+            if ($rc == 0) {
+                $this->ready = true;
+                $this->holds = $this->more();
+                return .ok(true);
+            }
+
+            $fed = guard $this->feed() else ($e) {
+                if ($e->ended()) {
+                    return .error($this->fail(.layer('tls: the peer closed during the handshake')));
+                }
+
+                return .error($this->fail($e));
+            }
+
+            if (!$fed) {
+                return .ok(false);
+            }
+        }
+    }
+
+    /**
+     * What one record has for `$into`, or null when no whole one is here, or only records without
+     * data came for a while.
+     */
+    public function take(string& $into, usize $most) : result<usize?, tcp::Error>
+    {
+        try $this->alive();
+
+        if ($this->readShut) {
+            return .error(.closed);
+        }
+
+        if ($this->over != null) {
+            $why = guard $this->over;
+            return .error($why);
+        }
+
+        usize $ask = std::math::min($most, RECORD);
+
+        if ($ask == 0) {
+            return .ok($ask);
+        }
+
+        $done = try $this->shake();
+
+        if (!$done) {
+            return .ok(null);
+        }
+
+        if ($into->room() < $ask) {
+            $into->reserve($into->size() + $ask);
+        }
+
+        int32 $rounds = 0;
+
+        while (true) {
+            int32 $code = 0;
+            int64 $left = ($this->wire->size() - $this->at) as int64;
+            $wire = $this->wire->data();
+            int32 $got = tls_read($this->raw, $wire:$ + $this->at, &$left, $into->spare(), $ask as int64, &$code);
+
+            $this->consumed($left);
+
+            // an answer the session had to give. when it does not go, the next write says so
+            $answered = $this->flush();
+
+            // a peer that keeps asking and never reads would have them pile up without end
+            if (tls_waiting($this->raw) > ANSWERS_MAX) {
+                return .error($this->fail(.layer('tls: the peer keeps asking and does not read the answers')));
+            }
+
+            if ($got > 0) {
+                $into->commit($got as usize);
+                $this->holds = $this->more();
+
+                return .ok($got as usize);
+            }
+
+            if ($got == TLS_END) {
+                return .error($this->end(.eof));
+            }
+
+            if ($got == TLS_FAILED) {
+                return .error($this->fail(failure($code)));
+            }
+
+            // a peer may send records without data for as long as it likes, and the lock is held here
+            if ($rounds == ROUNDS_MAX) {
+                $this->holds = false;
+                return .ok(null);
+            }
+
+            $rounds = $rounds + 1;
+
+            $fed = guard $this->feed() else ($e) {
+                if ($e->ended()) {
+                    return .error($this->end(.layer('tls: the peer closed without a goodbye, so the end may be missing')));
+                }
+
+                return .error($this->end($e));
+            }
+
+            if (!$fed) {
+                $this->holds = false;
+                return .ok(null);
+            }
+        }
+    }
+
+    /**
+     * Encrypt and send of `$head` then `$body` from `$from` on: how many bytes were taken, or null
+     * when the socket has no room for what was taken before.
+     */
+    public function put(const string& $head, const string& $body, usize $from) : result<usize?, tcp::Error>
+    {
+        $room = try $this->writable();
+
+        if (!$room) {
+            return .ok(null);
+        }
+
+        usize $headSize = $head->size();
+        usize $total = $headSize + $body->size();
+        usize $at = $from;
+
+        $h = $head->data();
+        $b = $body->data();
+
+        while ($at < $total && $at - $from < SEAL_STEP) {
+            int32 $code = 0;
+            int32 $took = 0;
+
+            // the C side takes one record of it at most
+            if ($at < $headSize) {
+                $took = tls_write($this->raw, $h:$ + $at, ($headSize - $at) as int64, &$code);
+            } else {
+                $took = tls_write($this->raw, $b:$ + ($at - $headSize), ($total - $at) as int64, &$code);
+            }
+
+            if ($took == TLS_AGAIN) {
+                break;
+            }
+
+            if ($took < 0) {
+                return .error($this->fail(failure($code)));
+            }
+
+            $at = $at + ($took as usize);
+        }
+
+        try $this->flush();
+
+        if ($at == $from && $from < $total) {
+            return .ok(null);
+        }
+
+        return .ok($at - $from);
+    }
+
+    /**
+     * `put` with a file's bytes.
+     */
+    public function putFile(int32 $file, uint64 $offset, uint64 $count) : result<usize?, tcp::Error>
+    {
+        $room = try $this->writable();
+
+        if (!$room) {
+            return .ok(null);
+        }
+
+        usize $ask = std::math::min($count, SEAL_STEP as uint64) as usize;
+        $plain = '';
+        $rest = '';
+
+        try tcp::readFileAt($file, $offset, $ask, $plain);
+
+        return $this->put($plain, $rest, 0);
+    }
+
+    /**
+     * What is owed, as far as the socket takes it: true once nothing is.
+     */
+    public function drain() : result<bool, tcp::Error>
+    {
+        try $this->alive();
+
+        if ($this->broken) {
+            return .error(.broken);
+        }
+
+        try $this->flush();
+
+        return .ok(!$this->owes());
+    }
+
+    /**
+     * Shut one direction or both. The write side goes once the goodbye and what is owed are out.
+     */
+    public function shut(tcp::Direction $which) : status<tcp::Error>
+    {
+        if ($this->closed) {
+            return .error(.closed);
+        }
+
+        if ($which != tcp::Direction::write) {
+            $this->readShut = true;
+        }
+
+        if ($which == tcp::Direction::read || $this->writeShut) {
+            return .ok;
+        }
+
+        $this->writeShut = true;
+        $this->farewell();
+
+        // what is owed goes first: the end of the stream follows it, with whatever call sends it
+        $this->last = true;
+        return $this->flush();
+    }
+
+    /**
+     * Give up on what is not out yet.
+     */
+    public function sever() : void
+    {
+        $this->broken = true;
+        $this->out = '';
+        $this->sent = 0;
+    }
+
+    /**
+     * Say goodbye if there is room for it, close the socket and let the session go.
+     */
+    public function close() : void
+    {
+        if ($this->closed) {
+            return;
+        }
+
+        if (!$this->writeShut) {
+            $this->farewell();
+
+            // a goodbye with no room to go is lost: closing does not wait for it
+            $said = $this->flush();
+        }
+
+        $this->closed = true;
+        $this->socket->close();
+        tls_free($this->raw);
+        $this->raw:$ = null;
+        $this->wire = '';
+        $this->out = '';
+        $this->holds = false;
+    }
+
+    /**
+     * 12 or 13, or 0 before the handshake is done.
+     */
+    public function version() : int32
+    {
+        if ($this->closed || !$this->ready) {
+            return 0;
+        }
+
+        return tls_version($this->raw);
+    }
+
+    /**
+     * The ALPN name agreed on, or null when there is none or the handshake is not done.
+     */
+    public function protocol() : string?
+    {
+        if ($this->closed || !$this->ready) {
+            return null;
+        }
+
+        $name = tls_protocol($this->raw);
+
+        if ($name:$ == null) {
+            return null;
+        }
+
+        return str::from($name);
+    }
+
+    private function alive() : status<tcp::Error>
+    {
+        if ($this->closed) {
+            return .error(.closed);
+        }
+
+        $why = guard $this->failed else {
+            return .ok;
+        }
+
+        return .error($why);
+    }
+
+    /**
+     * Whether more may be encrypted now: the handshake is done and nothing is owed.
+     */
+    private function writable() : result<bool, tcp::Error>
+    {
+        try $this->alive();
+
+        if ($this->writeShut) {
+            return .error(.closed);
+        }
+
+        if ($this->broken) {
+            return .error(.broken);
+        }
+
+        $done = try $this->shake();
+
+        if (!$done) {
+            return .ok(false);
+        }
+
+        return $this->drain();
+    }
+
+    private function farewell() : void
+    {
+        if ($this->ready && !$this->broken && $this->failed == null) {
+            tls_goodbye($this->raw);
+        }
+    }
+
+    /**
+     * Bytes off the socket for the session to work on. False when there are none yet.
+     */
+    private function feed() : result<bool, tcp::Error>
+    {
+        usize? $got = try $this->socket->tryRead($this->wire, WIRE_READ);
+
+        if ($got == null) {
+            // an idle connection keeps no buffer
+            $this->wire = '';
+            $this->at = 0;
+            return .ok(false);
+        }
+
+        return .ok(true);
+    }
+
+    private function consumed(int64 $left) : void
+    {
+        $this->at = $this->wire->size() - ($left as usize);
+
+        if ($left == 0) {
+            $this->wire->clear();
+            $this->at = 0;
+        }
+    }
+
+    private const function more() : bool
+    {
+        return $this->at < $this->wire->size() || tls_pending($this->raw) != 0;
+    }
+
+    /**
+     * Send what the session has to say until the socket is full, then the end of the stream if
+     * that was all.
+     */
+    private function flush() : status<tcp::Error>
+    {
+        if ($this->broken) {
+            // nothing more can be sent, but the peer still hears that it is over
+            return $this->endWrites();
+        }
+
+        while (true) {
+            if ($this->sent == $this->out->size()) {
+                $this->out->clear();
+                $this->sent = 0;
+
+                if (!takeWire($this->raw, $this->out)) {
+                    break;
+                }
+            }
+
+            usize? $put = guard $this->socket->tryWrite($this->out, $this->sent) else ($e) {
+                $this->sever();
+                return .error($e);
+            }
+
+            usize $went = guard $put else {
+                return .ok;
+            }
+
+            $this->sent = $this->sent + $went;
+        }
+
+        $this->out = '';
+
+        return $this->endWrites();
+    }
+
+    /**
+     * Shut the socket's write side, if that is what was left to do.
+     */
+    private function endWrites() : status<tcp::Error>
+    {
+        if (!$this->last) {
+            return .ok;
+        }
+
+        $this->last = false;
+        return $this->socket->shutdown(.write);
+    }
+
+    private function end(tcp::Error $why) : tcp::Error
+    {
+        $this->holds = false;
+        $this->over = $why;
+        return $why;
+    }
+
+    private function fail(tcp::Error $why) : tcp::Error
+    {
+        $this->holds = false;
+        $this->failed = $why;
+        return $why;
+    }
+}

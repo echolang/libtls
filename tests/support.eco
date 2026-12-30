@@ -1,0 +1,161 @@
+/**
+ * Helpers the tests share. Each one dies with a sentence instead of handing a failure back.
+ */
+
+use ecotest::expect;
+use std::fs;
+use std::thread;
+
+internal function ms(int64 $n) : tcp::Deadline
+{
+    return tcp::Deadline(ms: $n);
+}
+
+internal function cert(const string& $name) : string
+{
+    $text = guard fs::readfile("tests/certs/{$name}") else ($e) {
+        die("{$name}: {$e}");
+    }
+
+    return $text;
+}
+
+/**
+ * A server with one of the test certificates, `ec` or `rsa`.
+ */
+internal function serverWith(const string& $name) : tls::Server
+{
+    $s = guard tls::Server::load(certificate: "tests/certs/{$name}.pem", key: "tests/certs/{$name}.key") else ($e) {
+        die("server: {$e}");
+    }
+
+    return $s;
+}
+
+/**
+ * A client that trusts the test CA.
+ */
+internal function trusting() : tls::Client
+{
+    $c = guard tls::Client::trusting(roots: cert('ca.pem')) else ($e) {
+        die("client: {$e}");
+    }
+
+    return $c;
+}
+
+internal struct Ends
+{
+    public tls::Stream $client;
+    public tls::Stream $server;
+
+    // what the client's session writes to, for a test that sends bytes of its own
+    public tcp::Stream $raw;
+}
+
+/**
+ * Both ends of a connection, neither of which has said anything yet.
+ */
+internal function fresh(tls::Client $c, tls::Server $s, const string& $host = 'localhost') : Ends
+{
+    $p = guard tcp::Stream::pair(ms(5000)) else ($e) {
+        die("pair: {$e}");
+    }
+
+    $server = guard $s->accept($p->server) else ($e) {
+        die("accept: {$e}");
+    }
+
+    $client = guard $c->connect($p->client, host: $host) else ($e) {
+        die("connect: {$e}");
+    }
+
+    return Ends($client, $server, $p->client);
+}
+
+/**
+ * Take turns until both handshakes are done, on one thread.
+ */
+internal function shaken(const Ends& $ends) : bool
+{
+    tls::Stream $a = $ends->client;
+    tls::Stream $b = $ends->server;
+    $by = ms(10000);
+
+    while (!$by->passed()) {
+        $one = guard $a->tryHandshake() else ($e) {
+            die("client handshake: {$e}");
+        }
+
+        $two = guard $b->tryHandshake() else ($e) {
+            die("server handshake: {$e}");
+        }
+
+        if ($one && $two) {
+            return true;
+        }
+
+        thread::sleep(1);
+    }
+
+    return false;
+}
+
+/**
+ * Both ends of a connection with the handshake behind them.
+ */
+internal function connected() : Ends
+{
+    $ends = fresh(trusting(), serverWith('ec'));
+
+    expect(shaken($ends))->yes(says: 'both sides finish');
+    return $ends;
+}
+
+/**
+ * `$n` bytes counting 0..250 over and over, so one dropped or out of order shows.
+ */
+internal function pattern(usize $n) : string
+{
+    $out = '';
+    usize $i = 0;
+
+    $out->reserve($n);
+
+    while ($i < $n) {
+        $out->push(($i % 251) as uint8);
+        $i = $i + 1;
+    }
+
+    return $out;
+}
+
+/**
+ * What `$s` reads until its peer says goodbye.
+ */
+internal function drain(tls::Stream $s) : string
+{
+    $all = '';
+
+    guard tcp::readAll($s, $all, max: 1073741824, ms(20000)) else ($e) {
+        die("drain: {$e}");
+    }
+
+    return $all;
+}
+
+/**
+ * What `$s` has a poller watch for when its user wants `$want`.
+ */
+internal function asks(const tls::Stream& $s, tcp::Interest? $want) : string
+{
+    $needed = guard $s->needs($want) else {
+        return 'none';
+    }
+
+    return match ($needed) {
+        .read => 'read',
+        .write => 'write',
+        .both => 'both',
+    };
+}

@@ -1,0 +1,51 @@
+/**
+ * The client side, for a peer whose certificate is known: a private CA, a service of one's own.
+ * It does not read the system's list of public CAs.
+ */
+
+namespace tls;
+
+/**
+ * Makes TLS connections to servers whose certificate one of the given roots signed.
+ */
+#[atomic]
+public class Client
+{
+    private const Config $config;
+
+    private constructor(Config $config)
+    {
+        $this->config = $config;
+    }
+
+    /**
+     * Trust the certificates in `$roots` (PEM, one or many), and nothing else. `$protocols` are
+     * the ALPN names to ask for, none by default.
+     */
+    public static function trusting(roots: const string& $roots, protocols: array<string> $protocols = []) : result<Client, LoadError>
+    {
+        $config = try Config::trusting($roots, $protocols);
+
+        return .ok(Client($config));
+    }
+
+    /**
+     * `$stream` as a TLS connection to `$host`, the name its certificate has to carry. The
+     * handshake runs with the first read or write, or `tryHandshake`. An IP address works when the
+     * certificate names it, but it is sent as the server name too, which a strict server may refuse.
+     */
+    public function connect(tcp::Stream $stream, host: const string& $host) : result<Stream, tcp::Error>
+    {
+        if ($host->empty()) {
+            $stream->close();
+            return .error(.invalid('tls: a client has to name the server it expects'));
+        }
+
+        if (cut($host)) {
+            $stream->close();
+            return .error(.invalid('tls: there is a NUL byte in the host'));
+        }
+
+        return Stream::over($stream, $this->config, $host);
+    }
+}

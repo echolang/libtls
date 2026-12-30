@@ -1,0 +1,147 @@
+/**
+ * The server side: a certificate and its key, put between accepting a connection and serving it.
+ *
+ *     $tls = guard tls::Server::load(certificate: 'fullchain.pem', key: 'privkey.pem');
+ *     $link = guard $tls->wrap($stream);
+ */
+
+use std::fs;
+use std::thread;
+
+namespace tls;
+
+/**
+ * Where a server's certificate came from, for `reload`.
+ */
+internal struct Files
+{
+    public fs::path $certificate;
+    public fs::path $key;
+}
+
+/**
+ * Turns accepted connections into TLS ones. Any number of threads may wrap and reload at once.
+ */
+#[atomic]
+public class Server : tcp::Acceptor
+{
+    private thread::mutex<Config> $config;
+    private const array<string> $protocols;
+    private const Files? $files;
+
+    private constructor(Config $config, array<string> $protocols, Files? $files)
+    {
+        $this->config = thread::mutex<Config>($config);
+        $this->protocols = $protocols;
+        $this->files = $files;
+    }
+
+    /**
+     * From two PEM files: the certificate with its intermediates behind it (`fullchain.pem`) and
+     * its private key, RSA or EC, not encrypted. Fails when either does not parse or the key is
+     * not the certificate's. `$protocols` are the ALPN names offered, the preferred one first: a
+     * client that asks for others only is refused, one that does not ask is served.
+     */
+    public static function load(certificate: const fs::path& $certificate, key: const fs::path& $key, protocols: array<string> $protocols = ['http/1.1']) : result<Server, LoadError>
+    {
+        $files = Files($certificate, $key);
+        $config = try Server::read($files, $protocols);
+
+        return .ok(Server($config, $protocols, $files));
+    }
+
+    /**
+     * From the PEM text itself, for a certificate that is not in a file.
+     */
+    public static function of(certificate: const string& $certificate, key: const string& $key, protocols: array<string> $protocols = ['http/1.1']) : result<Server, LoadError>
+    {
+        $config = try Config::serving($certificate, $key, $protocols);
+
+        return .ok(Server($config, $protocols, null));
+    }
+
+    /**
+     * Read the files again and use them for every connection from now on, as after a renewal.
+     * Open connections keep the certificate they started with. When it fails, nothing changes.
+     */
+    public function reload() : status<LoadError>
+    {
+        $files = guard $this->files else {
+            return .error(.notFromFiles);
+        }
+
+        $fresh = try Server::read($files, $this->protocols);
+
+        $this->swap($fresh);
+        return .ok;
+    }
+
+    /**
+     * Use this certificate and key, as PEM text, for every connection from now on.
+     */
+    public function reload(certificate: const string& $certificate, key: const string& $key) : status<LoadError>
+    {
+        $fresh = try Config::serving($certificate, $key, $this->protocols);
+
+        $this->swap($fresh);
+        return .ok;
+    }
+
+    /**
+     * `$stream` as a TLS connection whose handshake has not started. Nothing is sent or waited
+     * for: `tryHandshake` does that, or the first read or write.
+     */
+    public function wrap(tcp::Stream $stream) : result<tcp::Link, tcp::Error>
+    {
+        $session = try $this->accept($stream);
+
+        return .ok($session);
+    }
+
+    /**
+     * `wrap`, for code that wants the version and the protocol too.
+     */
+    public function accept(tcp::Stream $stream) : result<Stream, tcp::Error>
+    {
+        return Stream::over($stream, $this->current(), '');
+    }
+
+    private function current() : Config
+    {
+        $held = $this->config->lock();
+
+        return $held->value;
+    }
+
+    private function swap(Config $fresh) : void
+    {
+        $held = $this->config->lock();
+
+        $held->value = $fresh;
+    }
+
+    private static function read(const Files& $files, const array<string>& $protocols) : result<Config, LoadError>
+    {
+        $certificate = guard fs::readfile($files->certificate) else ($e) {
+            return .error(.unreadable("{$files->certificate}", $e));
+        }
+
+        $key = guard fs::readfile($files->key) else ($e) {
+            return .error(.unreadable("{$files->key}", $e));
+        }
+
+        $config = Config::serving($certificate, $key, $protocols);
+
+        // parsed or not, the text of the key is not needed again
+        wipe($key);
+        return $config;
+    }
+
+    /**
+     * Speak only TLS 1.2 (12) or 1.3 (13): for tests, before the first connection.
+     */
+    internal function only(int32 $version) : void
+    {
+        tls_only_version($this->current()->raw, $version);
+    }
+}

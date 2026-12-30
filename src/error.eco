@@ -1,0 +1,77 @@
+/**
+ * Why a certificate, a key or a list of protocols was not taken: what `Server::load`, `reload` and
+ * `Client::trusting` answer. A connection fails with `tcp::Error`, as every `Link` does.
+ */
+
+namespace tls;
+
+/**
+ * What was wrong with what a server or a client was made from.
+ */
+public enum LoadError
+{
+    /**
+     * The file could not be read.
+     */
+    case unreadable(string $path, std::io::ioerror $why);
+
+    /**
+     * The certificate, or a client's roots, did not parse, or there was none in the text.
+     */
+    case certificate(string $why);
+
+    /**
+     * The private key did not parse. An encrypted one does not.
+     */
+    case key(string $why);
+
+    /**
+     * Both parsed, and the key is not the certificate's.
+     */
+    case mismatch;
+
+    /**
+     * The ALPN names cannot be offered: too many, or one that is empty, too long or has a comma or
+     * a NUL in it.
+     */
+    case protocols(string $why);
+
+    /**
+     * `reload` without arguments, on a server that was not made from files.
+     */
+    case notFromFiles;
+
+    /**
+     * Nothing wrong with what was given: no memory, or no randomness to start with.
+     */
+    case setup(string $why);
+}
+
+/**
+ * What c/tls.c was working on when it failed.
+ */
+internal enum Part : int32
+{
+    case setup = 0;
+    case certificate = 1;
+    case key = 2;
+    case mismatch = 3;
+    case protocols = 4;
+}
+
+/**
+ * A failure of c/tls.c to make a configuration.
+ */
+internal function refusal(int32 $part, int32 $code) : LoadError
+{
+    $why = textOf($code);
+    $at = Part::from($part) ?? Part::setup;
+
+    return match ($at) {
+        .setup => .setup($why),
+        .certificate => .certificate($why),
+        .key => .key($why),
+        .mismatch => .mismatch,
+        .protocols => .protocols($why),
+    };
+}
